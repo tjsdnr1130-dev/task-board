@@ -1,144 +1,228 @@
-// 서버 없이 동작: 요청번호 하나에 인원·모드·분류·시드가 모두 들어 있어서
-// 같은 번호를 입력한 모든 사람의 화면이 같은 결과를 계산한다.
+// 온라인 라이어 게임 (업무 화면 위장)
+// - 중계: ntfy.sh 의 비밀 토픽 (방 번호 = 추측 불가능한 무작위 문자열)
+// - 보안: 참가자마다 브라우저에서 ECDH 키를 만들고, 요청자(방장)가
+//   각자의 제시어를 그 사람의 키로만 풀리게 AES-GCM 으로 암호화해 보낸다.
+//   다른 사람 화면에서는 남의 배정 항목을 풀 수 없고, 누가 라이어인지도 알 수 없다.
+const RELAY = "https://ntfy.sh/";
 const CATS = Object.keys(CATEGORIES);
 const SITE = location.origin + location.pathname;
 const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const rid = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
+const randInt = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-function rng(seed) { // mulberry32
-  return () => {
-    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
-    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+const room = new URLSearchParams(location.search).get("r");
+const KEY = "wr2_" + room;
+let me = null;       // { id, name, priv(jwk), pub(jwk), host?, hostState? }
+let roster = [];     // [{id, name}]
+let round = null;    // 내가 받은 최신 회차
+let seen = {};       // id -> 확인한 회차
+let lastReveal = 0;
+
+// ---------- 암호 ----------
+async function genKeys() {
+  const k = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
+  return { priv: await crypto.subtle.exportKey("jwk", k.privateKey), pub: await crypto.subtle.exportKey("jwk", k.publicKey) };
+}
+async function shared(privJwk, pubJwk) {
+  const priv = await crypto.subtle.importKey("jwk", privJwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveKey"]);
+  const pub = await crypto.subtle.importKey("jwk", pubJwk, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  return crypto.subtle.deriveKey({ name: "ECDH", public: pub }, priv, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function seal(key, text) {
+  const pad = new Uint8Array(96); // 바이트 길이 고정: 암호문 길이로 라이어가 드러나지 않게
+  pad.set(enc.encode(text).slice(0, 96));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, pad);
+  return b64(iv) + "." + b64(ct);
+}
+async function open(key, box) {
+  const [iv, ct] = box.split(".");
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, key, unb64(ct));
+  return dec.decode(pt).replace(/\u0000+$/, "");
+}
+
+// ---------- 중계 ----------
+async function send(msg) {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch(RELAY + "wr2-" + room, { method: "POST", body: JSON.stringify(msg) });
+      if (r.ok) return true;
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  alert("전송에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+  return false;
+}
+function listen() {
+  const es = new EventSource(RELAY + "wr2-" + room + "/sse?since=all");
+  es.onopen = () => $("conn").textContent = "실시간 연결됨";
+  es.onerror = () => $("conn").textContent = "재연결 중…";
+  es.onmessage = e => {
+    try { const d = JSON.parse(e.data); if (d.event === "message") handle(JSON.parse(d.message)); } catch (err) {}
   };
 }
 
-// ---- 요청번호 인코딩: WR-<본문><검증문자>-<회차>
-function encode(seed, cat, players, mode) {
-  const v = ((seed * CATS.length + cat) * 8 + (players - 3)) * 2 + mode;
-  const body = v.toString(36).toUpperCase().padStart(6, "0");
-  return body + check(body);
+// ---------- 메시지 처리 ----------
+const queue = [];
+let busy = false;
+function handle(m) { queue.push(m); if (!busy) drain(); }
+async function drain() {
+  busy = true;
+  while (queue.length) { try { await process(queue.shift()); } catch (e) { console.warn(e); } }
+  busy = false;
 }
-function check(body) {
-  let s = 0;
-  for (let i = 0; i < body.length; i++) s += parseInt(body[i], 36) * (i + 3);
-  return (s % 36).toString(36).toUpperCase();
-}
-function decode(code) {
-  const m = code.trim().toUpperCase().match(/^(?:WR-)?([0-9A-Z]{6,})([0-9A-Z])-(\d{1,3})$/);
-  if (!m || check(m[1]) !== m[2]) return null;
-  let v = parseInt(m[1], 36);
-  const mode = v % 2; v = Math.floor(v / 2);
-  const players = v % 8 + 3; v = Math.floor(v / 8);
-  const cat = v % CATS.length; const seed = Math.floor(v / CATS.length);
-  return { seed, cat, players, mode, round: Number(m[3]), body: m[1] + m[2] };
+async function process(m) {
+  if (m.t === "join" && me.host) {
+    const hs = me.hostState;
+    if (!hs.players.find(p => p.id === m.id) && hs.players.length < 10) {
+      hs.players.push({ id: m.id, name: m.name, pub: m.pub });
+      save();
+      await send({ t: "roster", list: hs.players.map(p => ({ id: p.id, name: p.name })) });
+    }
+  }
+  if (m.t === "roster") { roster = m.list; renderRoster(); }
+  if (m.t === "round") {
+    const mine = m.items[me.id];
+    if (!mine) { round = { r: m.r, missing: true, cat: m.cat, first: m.first }; renderRound(); return; }
+    const key = await shared(me.priv, m.hostPub);
+    const item = await open(key, mine);
+    round = { r: m.r, cat: m.cat, mode: m.mode, first: m.first, item };
+    $("resultPanel").classList.add("hide");
+    renderRound();
+  }
+  if (m.t === "seen") { seen[m.id] = Math.max(seen[m.id] || 0, m.r); renderRoster(); }
+  if (m.t === "reveal") {
+    lastReveal = Math.max(lastReveal, m.r);
+    $("resultRound").textContent = m.r + "회차";
+    $("rLiar").textContent = m.liar;
+    $("rWord").textContent = m.word;
+    $("rFoolRow").classList.toggle("hide", !m.fool);
+    $("rFool").textContent = m.fool || "";
+    $("resultPanel").classList.remove("hide");
+    if (me.host) $("revealBtn").disabled = true;
+  }
 }
 
-// ---- 회차별 결과
-function roundOf(g) {
-  const words = CATEGORIES[CATS[g.cat]].slice();
-  const r1 = rng(g.seed);
-  for (let i = words.length - 1; i > 0; i--) { const j = Math.floor(r1() * (i + 1)); [words[i], words[j]] = [words[j], words[i]]; }
-  const n = words.length, k = (g.round - 1) % n;
-  const word = words[k];
-  let fool = words[(k + Math.floor(n / 2)) % n];
-  if (fool === word) fool = words[(k + 1) % n];
-  const r2 = rng(g.seed * 1000 + g.round);
-  return { word, fool, liar: Math.floor(r2() * g.players) + 1, first: Math.floor(r2() * g.players) + 1 };
+// ---------- 화면 ----------
+function renderRoster() {
+  const r = round ? round.r : 0;
+  $("roster").innerHTML = roster.length ? roster.map((p, i) => {
+    const st = !r ? '<span class="st wait">대기</span>'
+      : (seen[p.id] || 0) >= r ? '<span class="st ok">확인 완료</span>' : '<span class="st wait">미확인</span>';
+    return `<tr><td>${i + 1}</td><td>${esc(p.name)}${p.id === me.id ? " (본인)" : ""}</td><td>${st}</td></tr>`;
+  }).join("") : '<tr><td colspan="3">참여자 없음</td></tr>';
+}
+function renderRound() {
+  $("roundNo").textContent = round.r + "회차";
+  $("dCat").textContent = round.cat;
+  $("dFirst").textContent = round.first + " 담당자부터 순서대로 의견 공유";
+  if (round.missing) { $("dItemCell").innerHTML = '<span class="st wait">이번 회차 미포함 (다음 회차부터 배정)</span>'; return; }
+  $("dItemCell").innerHTML = '<span class="mask" id="dMask">내용 보기</span><span class="val hide" id="dItem"></span>';
+  $("dItem").textContent = round.item === "\u0001" ? "※ 미배정 (확인 필요)" : round.item;
+  if (round.item === "\u0001") $("dItem").style.color = "#b3261e";
+  $("dMask").onclick = () => {
+    $("dMask").classList.add("hide"); $("dItem").classList.remove("hide");
+    if ((seen[me.id] || 0) < round.r) { seen[me.id] = round.r; send({ t: "seen", id: me.id, r: round.r }); renderRoster(); }
+  };
+  $("dItem").onclick = hideItem;
+  renderRoster();
+}
+function hideItem() { if ($("dItem")) { $("dItem").classList.add("hide"); $("dMask").classList.remove("hide"); } }
+document.addEventListener("keydown", e => { if (e.key === "Escape") hideItem(); });
+
+function showRoom() {
+  $("secCreate").classList.add("hide"); $("secJoin").classList.add("hide"); $("secRoom").classList.remove("hide");
+  $("pageTitle").textContent = "업무 배정 현황";
+  $("userName").textContent = me.name;
+  $("dNo").textContent = "WR-" + room.toUpperCase();
+  $("hostPanel").classList.toggle("hide", !me.host);
+  $("sharePanel").classList.toggle("hide", !me.host);
+  if (me.host) {
+    $("shareMsg").textContent = `[업무 배정 안내]\n요청번호: WR-${room.toUpperCase()}\n아래 링크에서 참여 등록 후 본인 배정 항목을 확인 바랍니다.\n${SITE}?r=${room}`;
+    $("hCat").innerHTML = '<option value="-1">전체 (임의 배정)</option>' + CATS.map((c, i) => `<option value="${i}">${c}</option>`).join("");
+    if (me.hostState.lastRound) $("revealBtn").disabled = false;
+  }
+  listen();
+}
+function save() { localStorage.setItem(KEY, JSON.stringify(me)); }
+
+// ---------- 방장 ----------
+async function createRoom() {
+  const name = $("cName").value.trim();
+  if (!name) { $("cErr").textContent = "이름을 입력해 주세요."; return; }
+  const newRoom = rid(12);
+  const k = await genKeys();
+  const id = rid(8);
+  const host = { id, name, ...k, host: true, hostState: { players: [{ id, name, pub: k.pub }], round: 0 } };
+  localStorage.setItem("wr2_" + newRoom, JSON.stringify(host));
+  location.href = SITE + "?r=" + newRoom;
+}
+// 첫 접속 시 방장 자신의 참여 명단을 올림
+async function hostBoot() {
+  await send({ t: "roster", list: me.hostState.players.map(p => ({ id: p.id, name: p.name })) });
 }
 
-// ---- 화면 전환
-function go(id) {
-  $("view").classList.toggle("hide", id !== "view");
-  $("new").classList.toggle("hide", id !== "new");
-  $("menuView").classList.toggle("on", id === "view");
-  $("menuNew").classList.toggle("on", id === "new");
+async function hostStart() {
+  const hs = me.hostState, players = hs.players;
+  if (players.length < 3) { $("hErr").textContent = "담당자가 3명 이상 참여해야 배정할 수 있습니다."; return; }
+  $("hErr").textContent = "";
+  $("startBtn").disabled = true;
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  let ci = Number($("hCat").value); if (ci < 0) ci = randInt(CATS.length);
+  const cat = CATS[ci], words = CATEGORIES[cat];
+  hs.used = hs.used || {};
+  let pool = words.filter(w => !(hs.used[cat] || []).includes(w));
+  if (pool.length < 2) { hs.used[cat] = []; pool = words.slice(); }
+  const word = pool[randInt(pool.length)];
+  const others = words.filter(w => w !== word);
+  const fool = others[randInt(others.length)];
+  hs.used[cat] = [...(hs.used[cat] || []), word];
+  const liar = randInt(players.length), first = randInt(players.length);
+  const items = {};
+  for (let i = 0; i < players.length; i++) {
+    const key = await shared(me.priv, players[i].pub);
+    const text = i !== liar ? word : mode === "fool" ? fool : "\u0001";
+    items[players[i].id] = await seal(key, text);
+  }
+  const r = (hs.round || 0) + 1;
+  // 결과(라이어·제시어)는 방장 브라우저에만 보관, 화면에는 공개 전까지 표시하지 않음
+  hs.round = r;
+  hs.lastRound = { r, liar: players[liar].name, word, fool: mode === "fool" ? fool : "" };
+  save();
+  const ok = await send({ t: "round", r, cat, mode, first: players[first].name, hostPub: me.pub, items });
+  $("startBtn").disabled = false;
+  if (ok) { $("startBtn").textContent = "다음 회차 배정"; $("revealBtn").disabled = false; }
 }
-
-// ---- 등록 화면
-for (let i = 3; i <= 10; i++) $("nPlayers").add(new Option(i, i, i === 5, i === 5));
-$("nCat").add(new Option("전체 (임의 배정)", "-1"));
-CATS.forEach((c, i) => $("nCat").add(new Option(c, i)));
-for (let i = 1; i <= 10; i++) $("qSeat").add(new Option(i + "번", i));
-
-function createReq() {
-  const players = Number($("nPlayers").value);
-  const mode = Number(document.querySelector("input[name=mode]:checked").value);
-  let cat = Number($("nCat").value);
-  if (cat < 0) cat = Math.floor(Math.random() * CATS.length);
-  const seed = Math.floor(Math.random() * 1048576);
-  const code = "WR-" + encode(seed, cat, players, mode) + "-01";
-  const names = $("nNames").value.split("\n").map(s => s.trim()).filter(Boolean);
-  let list = "";
-  if (names.length) list = "\n담당자 번호:\n" + names.slice(0, players).map((n, i) => `  ${i + 1}번 ${n}`).join("\n");
-  $("msg").textContent =
-`[업무 배정 안내]
-요청번호: ${code}
-조회: ${SITE}
-본인 담당자 번호로 조회 후 배정 항목을 확인 바랍니다. (1~${players}번)${list}`;
-  $("created").classList.remove("hide");
-  $("qNo").value = code;
+async function hostReveal() {
+  const lr = me.hostState.lastRound;
+  if (!lr || !confirm("검토 결과를 모든 담당자에게 공개합니다. 의견 공유와 투표가 끝났나요?")) return;
+  await send({ t: "reveal", ...lr });
 }
-function copyMsg() {
-  navigator.clipboard.writeText($("msg").textContent).then(() => {
+function copyShare() {
+  navigator.clipboard.writeText($("shareMsg").textContent).then(() => {
     $("copyBtn").textContent = "복사됨"; setTimeout(() => $("copyBtn").textContent = "복사", 1500);
   });
 }
-function goMine() { go("view"); $("qSeat").focus(); }
 
-// ---- 조회 화면
-let cur = null;
-function lookup() {
-  $("qErr").textContent = "";
-  const g = decode($("qNo").value), seat = Number($("qSeat").value);
-  if (!g) { $("qErr").textContent = "요청번호를 확인해 주세요."; return; }
-  if (!seat) { $("qErr").textContent = "담당자 번호를 선택해 주세요."; return; }
-  if (seat > g.players) { $("qErr").textContent = `이 요청의 담당자 번호는 1~${g.players}번입니다.`; return; }
-  cur = { g, seat, r: roundOf(g) };
-  localStorage.setItem("wr_last", JSON.stringify({ no: $("qNo").value, seat }));
-  const code = `WR-${g.body}-${String(g.round).padStart(2, "0")}`;
-  $("qNo").value = code;
-  $("dNo").textContent = code + ` (${g.round}회차)`;
-  $("dCat").textContent = CATS[g.cat] + (g.mode ? " / 특수" : " / 일반");
-  $("dSeat").textContent = seat + "번";
-  $("dFirst").textContent = `${cur.r.first}번 담당자부터 순서대로 의견 공유`;
-  const isLiar = seat === cur.r.liar;
-  let item, state;
-  if (isLiar && !g.mode) { item = "※ 미배정 (확인 필요)"; state = '<span class="st chk">재확인 대상</span>'; }
-  else { item = isLiar ? cur.r.fool : cur.r.word; state = '<span class="st ok">배정 완료</span>'; }
-  $("dItem").textContent = item;
-  $("dItem").dataset.state = state;
-  $("dState").innerHTML = '<span class="st wait">확인 전</span>';
-  hideItem();
-  $("detail").classList.remove("hide");
-  $("result").classList.add("hide");
-}
-function hideItem() { $("dItem").classList.add("hide"); $("dMask").classList.remove("hide"); }
-function toggleItem() {
-  const hidden = $("dItem").classList.contains("hide");
-  if (hidden) { $("dItem").classList.remove("hide"); $("dMask").classList.add("hide"); $("dState").innerHTML = $("dItem").dataset.state; }
-  else hideItem();
-}
-$("dItem").onclick = hideItem;
-document.addEventListener("keydown", e => { if (e.key === "Escape") hideItem(); if (e.key === "Enter" && e.target.id === "qNo") lookup(); });
-
-function nextRound() {
-  if (!cur) return;
-  const g = cur.g;
-  $("qNo").value = `WR-${g.body}-${String(g.round + 1).padStart(2, "0")}`;
-  lookup();
-}
-function showResult() {
-  if (!cur || !confirm("검토 결과를 공개합니다. 모든 담당자의 의견 공유가 끝났나요?")) return;
-  $("rLiar").textContent = cur.r.liar + "번 담당자";
-  $("rWord").textContent = cur.r.word;
-  $("rFoolRow").classList.toggle("hide", !cur.g.mode);
-  $("rFool").textContent = cur.r.fool;
-  $("result").classList.remove("hide");
+// ---------- 참가자 ----------
+async function joinRoom() {
+  const name = $("jName").value.trim();
+  if (!name) { $("jErr").textContent = "이름을 입력해 주세요."; return; }
+  const k = await genKeys();
+  me = { id: rid(8), name, ...k };
+  save();
+  if (await send({ t: "join", id: me.id, name, pub: me.pub })) showRoom();
 }
 
-// 링크에 ?no= 가 있으면 자동 입력, 아니면 마지막 조회 복원
-const qs = new URLSearchParams(location.search).get("no");
-const last = JSON.parse(localStorage.getItem("wr_last") || "null");
-if (qs) $("qNo").value = qs;
-else if (last) { $("qNo").value = last.no; $("qSeat").value = last.seat; }
+// ---------- 시작 ----------
+(async () => {
+  if (!crypto.subtle) { document.body.innerHTML = "이 브라우저는 지원되지 않습니다."; return; }
+  if (!room) { $("secCreate").classList.remove("hide"); return; }
+  me = JSON.parse(localStorage.getItem(KEY) || "null");
+  if (me) { showRoom(); if (me.host) hostBoot(); }
+  else { $("pageTitle").textContent = "업무 배정 참여 등록"; $("joinNo").textContent = "요청번호 WR-" + room.toUpperCase(); $("secJoin").classList.remove("hide"); }
+})();
