@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>업무 배정 조회 - 업무관리시스템</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; font-size: 13px; color: #333; background: #f3f4f6; }
+  header { height: 48px; background: #2b3a55; color: #fff; display: flex; align-items: center; padding: 0 18px; gap: 24px; }
+  header .logo { font-weight: 700; font-size: 15px; }
+  header nav span { margin-right: 18px; opacity: .8; cursor: default; }
+  header nav span.on { opacity: 1; border-bottom: 2px solid #8fb3ff; padding-bottom: 13px; }
+  header .user { margin-left: auto; opacity: .85; font-size: 12px; }
+  .wrap { display: flex; min-height: calc(100vh - 48px); }
+  aside { width: 190px; background: #fff; border-right: 1px solid #dde1e7; padding: 14px 0; flex-shrink: 0; }
+  aside .grp { padding: 10px 18px 4px; color: #8a93a3; font-size: 11px; }
+  aside a { display: block; padding: 8px 18px 8px 26px; color: #444; text-decoration: none; cursor: pointer; }
+  aside a.on { background: #eaf0fb; color: #1f4fb5; font-weight: 700; border-left: 3px solid #1f4fb5; padding-left: 23px; }
+  main { flex: 1; padding: 18px 24px; min-width: 0; }
+  .path { color: #8a93a3; font-size: 12px; margin-bottom: 6px; }
+  h2 { font-size: 18px; margin: 0 0 14px; color: #222; }
+  .panel { background: #fff; border: 1px solid #dde1e7; margin-bottom: 14px; }
+  .panel .ttl { padding: 10px 14px; border-bottom: 1px solid #e6e9ee; font-weight: 700; background: #fafbfc; }
+  .panel .body { padding: 14px; }
+  table.form { width: 100%; border-collapse: collapse; }
+  table.form th { width: 140px; background: #f6f7f9; text-align: left; font-weight: 600; color: #555; padding: 9px 12px; border: 1px solid #e3e6eb; }
+  table.form td { padding: 7px 12px; border: 1px solid #e3e6eb; }
+  input[type=text], select, textarea { font: inherit; padding: 5px 8px; border: 1px solid #c8cdd6; border-radius: 2px; background: #fff; }
+  textarea { width: 100%; height: 90px; resize: vertical; }
+  label.r { margin-right: 14px; cursor: pointer; }
+  .btns { margin-top: 12px; text-align: right; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid #b9c0cc; background: #fff; border-radius: 2px; cursor: pointer; margin-left: 4px; }
+  button.pri { background: #1f4fb5; border-color: #1f4fb5; color: #fff; }
+  button:hover { filter: brightness(.96); }
+  .hint { color: #8a93a3; font-size: 12px; margin-top: 6px; }
+  .mask { display: inline-block; background: #eef1f5; color: #8a93a3; padding: 2px 10px; cursor: pointer; border: 1px dashed #c8cdd6; }
+  .val { font-weight: 700; font-size: 14px; color: #1d2b4a; }
+  .st { display: inline-block; padding: 1px 8px; font-size: 11px; border-radius: 2px; border: 1px solid; }
+  .st.ok { color: #217a3c; border-color: #9fd3ae; background: #eef8f1; }
+  .st.chk { color: #b3261e; border-color: #efb1ab; background: #fdf0ef; }
+  .st.wait { color: #6b7280; border-color: #d1d5db; background: #f5f6f7; }
+  table.list { width: 100%; border-collapse: collapse; }
+  table.list th { background: #f6f7f9; border-top: 2px solid #2b3a55; border-bottom: 1px solid #dde1e7; padding: 8px; font-weight: 600; }
+  table.list td { border-bottom: 1px solid #eceef2; padding: 8px; text-align: center; color: #555; }
+  table.list td.l { text-align: left; }
+  pre.msg { background: #f6f7f9; border: 1px solid #e3e6eb; padding: 10px; white-space: pre-wrap; margin: 0; font-family: inherit; }
+  .hide { display: none; }
+  .err { color: #b3261e; margin-top: 8px; }
+  @media (max-width: 700px) { aside, header nav { display: none; } main { padding: 12px; } table.form th { width: 100px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">업무관리시스템</div>
+  <nav><span>홈</span><span class="on">업무관리</span><span>결재</span><span>게시판</span></nav>
+  <div class="user">사용자님 | 로그아웃</div>
+</header>
+<div class="wrap">
+  <aside>
+    <div class="grp">업무관리</div>
+    <a>대시보드</a>
+    <a id="menuView" class="on" onclick="go('view')">배정 조회</a>
+    <a id="menuNew" onclick="go('new')">요청 등록</a>
+    <a>진행 현황</a>
+    <div class="grp">결재</div>
+    <a>결재 대기함</a>
+    <a>결재 완료함</a>
+  </aside>
+
+  <main>
+    <!-- 배정 조회 -->
+    <section id="view">
+      <div class="path">홈 &gt; 업무관리 &gt; 배정 조회</div>
+      <h2>업무 배정 조회</h2>
+      <div class="panel">
+        <div class="ttl">조회 조건</div>
+        <div class="body">
+          <table class="form">
+            <tr><th>요청번호</th><td><input type="text" id="qNo" placeholder="WR-XXXXXX-01" style="width:200px"></td></tr>
+            <tr><th>담당자 번호</th><td><select id="qSeat"><option value="">선택</option></select>
+              <span class="hint" id="seatHint"></span></td></tr>
+          </table>
+          <div class="err" id="qErr"></div>
+          <div class="btns"><button class="pri" onclick="lookup()">조회</button></div>
+        </div>
+      </div>
+
+      <div class="panel hide" id="detail">
+        <div class="ttl">배정 상세</div>
+        <div class="body">
+          <table class="form">
+            <tr><th>요청번호</th><td id="dNo"></td></tr>
+            <tr><th>업무 분류</th><td id="dCat"></td></tr>
+            <tr><th>담당자</th><td id="dSeat"></td></tr>
+            <tr><th>배정 항목</th><td><span class="mask" id="dMask" onclick="toggleItem()">내용 보기</span>
+              <span class="val hide" id="dItem"></span></td></tr>
+            <tr><th>상태</th><td id="dState"></td></tr>
+            <tr><th>진행 순서</th><td id="dFirst"></td></tr>
+          </table>
+          <div class="hint">※ 배정 항목은 클릭 시 표시되며, ESC 키로 다시 가릴 수 있습니다.</div>
+          <div class="btns">
+            <button onclick="showResult()">검토 결과 조회</button>
+            <button class="pri" onclick="nextRound()">다음 회차 조회</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel hide" id="result">
+        <div class="ttl">검토 결과</div>
+        <div class="body">
+          <table class="form">
+            <tr><th>검토 대상자</th><td id="rLiar" class="val"></td></tr>
+            <tr><th>정상 배정 항목</th><td id="rWord" class="val"></td></tr>
+            <tr id="rFoolRow"><th>대상자 배정 항목</th><td id="rFool"></td></tr>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="ttl">공지사항</div>
+        <table class="list">
+          <tr><th style="width:60px">번호</th><th>제목</th><th style="width:100px">등록일</th></tr>
+          <tr><td>128</td><td class="l">업무 배정 조회 화면 개선 안내</td><td>2026.12.02</td></tr>
+          <tr><td>127</td><td class="l">연말 결재 마감 일정 공지</td><td>2026.11.28</td></tr>
+          <tr><td>126</td><td class="l">시스템 정기 점검 안내 (12/14 02:00~04:00)</td><td>2026.11.21</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <!-- 요청 등록 -->
+    <section id="new" class="hide">
+      <div class="path">홈 &gt; 업무관리 &gt; 요청 등록</div>
+      <h2>업무 요청 등록</h2>
+      <div class="panel">
+        <div class="ttl">요청 정보</div>
+        <div class="body">
+          <table class="form">
+            <tr><th>참여 인원</th><td><select id="nPlayers"></select> 명</td></tr>
+            <tr><th>처리 유형</th><td>
+              <label class="r"><input type="radio" name="mode" value="0" checked> 일반 (라이어)</label>
+              <label class="r"><input type="radio" name="mode" value="1"> 특수 (바보 라이어)</label>
+            </td></tr>
+            <tr><th>업무 분류</th><td><select id="nCat"></select></td></tr>
+            <tr><th>담당자 명단<br><span style="font-weight:400;color:#8a93a3">(선택)</span></th>
+              <td><textarea id="nNames" placeholder="한 줄에 한 명씩 입력하면 안내 문구에 번호가 붙습니다"></textarea></td></tr>
+          </table>
+          <div class="btns"><button class="pri" onclick="createReq()">등록</button></div>
+        </div>
+      </div>
+      <div class="panel hide" id="created">
+        <div class="ttl">등록 완료 — 아래 문구를 복사해 채팅방에 공유하세요</div>
+        <div class="body">
+          <pre class="msg" id="msg"></pre>
+          <div class="btns"><button onclick="copyMsg()" id="copyBtn">복사</button>
+            <button class="pri" onclick="goMine()">배정 조회로 이동</button></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="words.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
